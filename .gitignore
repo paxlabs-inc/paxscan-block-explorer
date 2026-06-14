@@ -1,0 +1,34 @@
+# ── Go ──────────────────────────────────────────────────────────────────────
+/bin/
+**/bin/
+*.exe
+*.test
+*.out
+vendor/
+coverage.out
+coverage.html
+
+# ── Node / frontend ─────────────────────────────────────────────────────────
+node_modules/
+frontend/dist/
+frontend/.solid/
+frontend/.output/
+*.tsbuildinfo
+
+# ── Env / secrets (NEVER commit) ────────────────────────────────────────────
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ── Editor / OS ─────────────────────────────────────────────────────────────
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# ── Local data / logs ───────────────────────────────────────────────────────
+*.log
+/tmp/
+/data/

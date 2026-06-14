@@ -1,0 +1,228 @@
+# explorer.frozen.kvx — FROZEN integration contract for the Paxscan Block Explorer.
+#
+# This is THE source of truth for the explorer's architecture, the microservice
+# split, the table-WRITE-ownership matrix (what makes the parallel build truly
+# conflict-free), and every inter-service seam (NOTIFY channels, REST API surface,
+# WS/SSE event shapes, partition-maintenance contract). Each microservice is a
+# single self-contained task for one Matrix Neo build-agent; agents code against
+# THIS contract, never against each other's internals.
+#
+# The canonical Postgres schema lives in schema/ (0001-0006), is APPLIED & VALIDATED
+# on PostgreSQL 18.4, and is frozen alongside this spec. Go structs mirroring it
+# live in pkg/models.
+#
+# Format: sectioned KV per the Matrix .kvx convention (see tachyon/internal/config/kvx.go).
+#   [section] / [section.sub]   key = "string"   num = 80   list = ["a","b"]   ${ENV}
+# String-typed values are ALWAYS double-quoted (Matrix .mtx lexer convention).
+#
+# STATUS: FROZEN. Design locked with Andrew on 2026-06-14. Changes require a new version.
+
+[meta]
+name        = "Paxscan Block Explorer"
+codename    = "paxscan"
+kind        = "microservice-block-explorer"
+version     = "1.0.0"
+status      = "frozen"
+frozen_at   = "2026-06-14"
+authors     = ["Andrew", "cursor-agent"]
+repo        = "github.com/paxlabs-inc/paxscan-block-explorer"
+supersedes  = "Blockscout/Paxscan"
+
+[mission]
+goal       = "a greenfield explorer that replaces Blockscout/Paxscan and is the authoritative source of truth for coin + token balances consumed by Paxport Wallet and the Matrix agents"
+why        = "Blockscout's concurrent EVM-level archive queries are the sole cause of the Paxeer node heap-OOM + AppHash crashes"
+core       = "the node is a write-once tip-following firehose, NEVER a query backend; all user queries hit Postgres"
+
+[principles]
+node_is_firehose      = "ingest writes once at the tip; never query the node on the read path"
+queries_hit_postgres  = "every user-facing query is served from Postgres, never from the chain"
+balances_in_db        = "coin balances from node-safe gRPC; token balances log-derived in-DB (no reorgs => safe running totals)"
+conflict_free_build   = "one service per build-agent; each owns a non-overlapping set of WRITE tables; shared layers are frozen"
+result_not_tech       = "the consumer UI surfaces deliverables/outcomes; protocol jargon stays hidden"
+
+[chain]
+native_coin   = "PAX"
+decimals      = 18
+base_denom    = "ahpx"
+display_denom = "hpx"
+scale         = "1 PAX = 1e18 ahpx"
+evm_chain_id  = 125
+cosmos_chain  = "hyperpax_125-1"
+client        = "Evmos v18 fork (evmosd / CometBFT)"
+bech32_prefix = "pax"
+finality      = "instant deterministic CometBFT — NO reorgs"
+
+# =============================== NODE SAFETY ===============================
+
+[node_safety]
+rule        = "NEVER call eth_* JSON-RPC anywhere (eth_getBalance, eth_call, eth_getLogs, filters, debug_trace) — it is the sole crash driver"
+ingest      = "Tendermint RPC /block + /block_results (decode MsgEthereumTx + ethereum_tx/tx_log events)"
+coin_balance= "evm-module gRPC Query/Balance(0xaddr) denom ahpx"
+token_verify= "evm-module gRPC Query/Storage (raw slot read)"
+code_abi    = "evm-module gRPC Query/Code"
+staking     = "Cosmos gRPC staking (validators) — node-safe"
+clients     = "all access via pkg/chain: tendermint/ (RPC), cosmos/ (gRPC), evm/ (evm-module gRPC)"
+
+# ============================== ARCHITECTURE ===============================
+
+[architecture]
+style       = "microservices, one service per Neo build-agent, truly conflict-free"
+glue        = "shared Postgres schema (schema/) + this frozen contract; no service imports another service"
+shared_layer= "pkg/ — frozen contract layer (chain clients, models, decode, notify, db, config, logging, types); imported, never modified by service agents"
+build_model = "Go workspace monorepo (go.work); pkg/ is one module; each services/<name>/ is its own module so agents build/test in isolation"
+frontend    = "SolidJS (fine-grained reactive realtime UI), talks to api + realtime over HTTP/WS"
+
+[architecture.layout]
+schema   = "canonical SQL migrations (source of truth, frozen)"
+pkg      = "frozen shared contract layer"
+services = "services/<name>/{cmd/<name>,internal,README.md}"
+deploy   = "deploy/<name>/ per-service deploy config (one dir per service)"
+docs     = "docs/contracts (frozen .kvx specs) + docs/agents (per-agent briefs)"
+
+# ===================== SERVICES + WRITE-OWNERSHIP MATRIX ===================
+# Each service WRITES only the tables listed. Overlapping writes are FORBIDDEN —
+# this exclusivity is the conflict-free guarantee. Everything else is read-only.
+
+[ownership]
+rule         = "a table has exactly ONE writer service; reads are unrestricted"
+frozen_tables= "no agent alters schema/ or pkg/; schema changes are raised centrally and re-frozen"
+
+[services.ingestor]
+agent    = "A1"
+role     = "tip-follow firehose: decode each new block from Tendermint and persist it"
+writes   = ["blocks", "transactions", "transaction_lookups", "logs", "addresses", "address_coin_balances", "indexer_state.last_block"]
+reads    = []
+sources  = ["tendermint RPC /block + /block_results", "evm gRPC Query/Balance (touched addresses)"]
+produces = ["NOTIFY new_block", "NOTIFY new_tx", "NOTIFY new_log"]
+owns_partition_maint = "calls ensure_block_partitions(tip) periodically (see contracts.partition)"
+
+[services.backfiller]
+agent    = "A2"
+role     = "historical backfill from Paxscan ETL, descending from tip; fills call traces"
+writes   = ["internal_transactions", "historical blocks/transactions/logs (ranges < live tip)", "indexer_state.backfill_cursor", "indexer_state.backfill_done"]
+reads    = ["Paxscan ETL source"]
+note     = "must call ensure_block_partitions before writing into any not-yet-provisioned historical range"
+
+[services.token-indexer]
+agent    = "A3"
+role     = "token catalog + transfers + token balances, derived from logs"
+writes   = ["tokens", "token_instances", "token_transfers", "address_current_token_balances", "address_token_balances"]
+reads    = ["logs (Transfer/Approval)", "evm gRPC Query/Storage (balance reconcile)"]
+note     = "token_id = 0 for erc20 rows (PK requires NOT NULL); maintains holder_count + transfer_count"
+
+[services.paxeer-indexer]
+agent    = "A4"
+role     = "Paxeer precompile economy + account-abstraction differentiators, decoded from logs"
+writes   = ["paxeer_payment_streams", "paxeer_stream_settlements", "paxeer_scheduler_jobs", "paxeer_oracle_submissions", "paxeer_tee_attestations", "user_operations", "signed_authorizations"]
+reads    = ["logs (precompile events)", "transactions (EIP-7702 authorization lists)"]
+precompiles = "streams 0x..0906, scheduler 0x..0905, oracle 0x..0903, PoFQ 0x..0904, TEEAttestor 0x..0907, EIP712 0x..0908"
+
+[services.verifier]
+agent    = "A5"
+role     = "contract source verification, proxy resolution, method/selector decoding"
+writes   = ["smart_contracts", "smart_contracts_additional_sources", "verification_statuses", "proxy_implementations", "contract_methods", "smart_contract_audit_reports"]
+reads    = ["evm gRPC Query/Code", "addresses"]
+note     = "verification_statuses pending-queue is the worker's work queue (partial index)"
+
+[services.stats]
+agent    = "A6"
+role     = "market/chain stats, daily rollups, validator set, curation/labels, cached counters"
+writes   = ["market_history", "transaction_stats", "validators", "constants", "address_coin_balances_daily", "paxeer_address_labels", "address_names", "address_tags", "scam_address_badge_mappings"]
+reads    = ["blocks", "transactions", "cosmos gRPC staking"]
+
+[services.api]
+agent    = "A7"
+role     = "read-only Etherscan-compatible REST query API"
+writes   = []
+reads    = ["all tables"]
+produces = ["REST API (see contracts.api)"]
+
+[services.realtime]
+agent    = "A8"
+role     = "WS/SSE fanout driven by LISTEN; no node polling on the read path"
+writes   = []
+reads    = ["LISTEN new_block/new_tx/new_log"]
+produces = ["WS/SSE streams (see contracts.realtime)"]
+
+[services.search]
+agent    = "A9"
+role     = "trigram search over tokens, contracts, labels, addresses"
+writes   = []
+reads    = ["tokens", "smart_contracts", "address_names", "addresses"]
+produces = ["search API"]
+
+[services.frontend]
+agent    = "A10"
+role     = "SolidJS explorer UI"
+writes   = []
+reads    = ["api over HTTP", "realtime over WS"]
+ui_rules = "no emojis, no purple gradients, no glow; separation by surface tone, never border strokes; Paxeer Blue #004CED single accent; Inter + JetBrains Mono"
+
+# ============================ NOTIFY CONTRACTS =============================
+# Emitted by the ingestor on commit of each block; consumed by realtime (LISTEN).
+
+[contracts.notify]
+emitter   = "ingestor"
+consumer  = "realtime"
+timing    = "emitted on commit of each block — no node polling on the read path"
+
+[contracts.notify.new_block]
+channel = "new_block"
+payload = "{\"number\":<int>,\"hash\":\"0x..\",\"tx_count\":<int>}"
+
+[contracts.notify.new_tx]
+channel = "new_tx"
+payload = "{\"hash\":\"0x..\",\"block\":<int>,\"from\":\"0x..\",\"to\":\"0x..\"}"
+
+[contracts.notify.new_log]
+channel = "new_log"
+payload = "{\"address\":\"0x..\",\"topic0\":\"0x..\",\"block\":<int>}"
+
+# ============================== API CONTRACT ===============================
+
+[contracts.api]
+style     = "Etherscan-compatible + explorer REST; read-only; served entirely from Postgres"
+hot_path  = "tx-by-hash resolves via transaction_lookups (one probe) -> PK fetch from pruned partition"
+encoding  = "addresses/hashes as 0x-hex on the wire; BYTEA in DB; uint256 as decimal strings"
+surfaces  = ["blocks", "transactions", "address (txs/tokens/balances)", "tokens", "token transfers", "logs", "contracts", "stats", "search"]
+
+# =========================== REALTIME CONTRACT =============================
+
+[contracts.realtime]
+transport = ["websocket", "sse"]
+source    = "LISTEN on the NOTIFY channels; fan-out to subscribers"
+events    = ["block", "tx", "log"]
+rule      = "never poll the node; the only realtime source is Postgres LISTEN/NOTIFY"
+
+# ========================= PARTITION CONTRACT ==============================
+
+[contracts.partition]
+function   = "SELECT ensure_block_partitions(p_upto BIGINT, p_size BIGINT DEFAULT 1000000, p_ahead INT DEFAULT 2)"
+defined_in = "schema/0006_partitioning.sql"
+owner      = "ingestor calls it periodically (~every 10k blocks or once a minute, NOT every block)"
+backfiller = "must call it before writing into any historical range not yet provisioned"
+why        = "DEFAULT partitions are a never-should-be-hit safety net; rows in DEFAULT block creation of the matching range partition"
+partitioned_tables = ["transactions", "logs", "internal_transactions", "token_transfers", "address_coin_balances", "address_token_balances"]
+size       = "1,000,000 blocks per partition (bounds partition count for cheap MergeAppend on recent-first feeds)"
+
+# =============================== INVARIANTS ================================
+
+[invariants]
+i1 = "no eth_* JSON-RPC anywhere — ingest via Tendermint RPC, state via Cosmos/evm gRPC"
+i2 = "the node is never on the read path; all queries hit Postgres"
+i3 = "exactly one writer service per table (conflict-free parallel build)"
+i4 = "schema/ and pkg/ are frozen; service agents never modify them"
+i5 = "tx-by-hash is single-probe via transaction_lookups; no cross-partition scans on hot paths"
+i6 = "no reorgs => log-derived running balances and append-only lookups are safe"
+i7 = "the ingestor keeps range partitions ahead of the tip; DEFAULT partitions stay empty"
+
+# =============================== PHASING ===================================
+
+[phasing]
+phase_0 = "DONE: canonical schema (0001-0006) applied + validated on PG18"
+phase_1 = "frozen pkg/ contract layer: chain clients, models, decode, notify, db, config, logging, types"
+phase_2 = "ingestor (A1) — the tip-follow firehose + NOTIFY + partition maintenance"
+phase_3 = "token-indexer (A3) + paxeer-indexer (A4) + backfiller (A2) in parallel (disjoint write scopes)"
+phase_4 = "api (A7) + realtime (A8) + search (A9) read surfaces"
+phase_5 = "verifier (A5) + stats (A6)"
+phase_6 = "frontend (A10) SolidJS UI"
